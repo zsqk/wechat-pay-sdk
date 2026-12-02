@@ -21,7 +21,10 @@ export async function genAuth(
   const nonceStr = crypto.randomUUID().replaceAll('-', '');
   const timestamp = Date.now().toString().slice(0, -3);
   const text = genText({ ...opt, nonceStr, timestamp });
-  const sign = await rsaSign({ hash: 'SHA-256', s: keyString }, text);
+  const sign = await rsaSign({
+    hash: 'SHA-256',
+    s: keyString.replaceAll(/\s/g, ''),
+  }, text);
   return `WECHATPAY2-SHA256-RSA2048 mchid="${mchid}",`
     .concat(`nonce_str="${nonceStr}",signature="${encodeBase64(sign)}",`)
     .concat(`timestamp="${timestamp}",`)

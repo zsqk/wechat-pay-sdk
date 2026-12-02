@@ -1,245 +1,345 @@
-import { genAuth } from './common/gen-auth.ts';
 import { assertArray, assertUnknownObject } from '@zsqk/somefn/ts/object';
-import { genAesKey } from '@zsqk/somefn/js/aes';
-
+import { genAuth } from './common/gen-auth.ts';
+import {
+  type DecryptedCertificate,
+  type PlatformPublicKey,
+  ResponseVerifier,
+} from './common/response-verifier.ts';
 import {
   assertCertificate,
-  Certificate,
   decryptCertificate,
 } from './components/get-certificates.ts';
-import {
+import type {
   PrepayReqParams,
   PrepayRes,
 } from './components/transactions-prepay.ts';
-import { PayDetailRes } from './components/transactions-get.ts';
-import {
+import type { PayDetailRes } from './components/transactions-get.ts';
+import type {
   RefundReqParams,
   RefundRes,
 } from './components/transactions-refund.ts';
 
-export class WxpaySDK {
-  /** 商户号 */
-  readonly mchid: string;
+export type { PlatformPublicKey } from './common/response-verifier.ts';
 
-  /** RSA 密钥序列号 */
-  private readonly rsaSN: string;
+const DEFAULT_ENDPOINT = 'https://api.mch.weixin.qq.com';
+const CERTIFICATES_PATH = '/v3/certificates';
+const REFUNDS_PATH = '/v3/refund/domestic/refunds';
+const DEFAULT_TIMEOUT_MS = 30_000;
+const decoder = new TextDecoder();
 
-  /** 微信支付接入点 */
-  private readonly endpoint: string;
+export type WxpayRequestOptions = {
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+};
 
-  /** RSA 密钥, 保密 */
-  private readonly keyString: string;
+export type WxpayConfig = {
+  mchid: string;
+  rsaSN: string;
+  keyString: string;
+  endpoint?: string;
+  apiV3KeyString?: string;
+  platformPublicKey?: PlatformPublicKey;
+  /** Enable response verification. Defaults to true if a platform public key is provided. */
+  verifyResponses?: boolean;
+  fetcher?: typeof fetch;
+  isDebug?: boolean;
+};
 
-  /**
-   * API V3 密钥
-   */
-  private readonly apiV3Key?: Promise<CryptoKey>;
+type ErrorKind = 'signing' | 'transport' | 'response' | 'http';
+type ResponseData = { response: Response; body: Uint8Array };
 
-  isDebug = false;
+/** A safe diagnostic without the provider response body or request credentials. */
+export class WxpayRequestError extends Error {
+  override readonly name = 'WxpayRequestError';
 
   constructor(
-    { mchid, rsaSN, endpoint, keyString, apiV3KeyString, isDebug }: {
-      mchid: string;
-      rsaSN: string;
-      keyString: string;
-      endpoint?: string;
-      apiV3KeyString?: string;
-      isDebug?: boolean;
-    },
+    readonly kind: ErrorKind,
+    readonly status?: number,
+    readonly code?: string,
   ) {
-    this.mchid = mchid;
-    this.rsaSN = rsaSN;
-    this.keyString = keyString;
-    this.endpoint = endpoint ?? 'https://api.mch.weixin.qq.com';
-    if (isDebug !== undefined) {
-      this.isDebug = isDebug;
-    }
-    if (apiV3KeyString !== undefined) {
-      this.apiV3Key = genAesKey(
-        'AES-GCM',
-        new TextEncoder().encode(apiV3KeyString),
-      ).then(([key]) => key);
-    }
+    super(`WeChat Pay request failed (${kind})`);
   }
+}
 
-  private genAuth(opt: {
-    method: string;
-    path: string;
-    body: string;
-  }): Promise<string> {
-    return genAuth(opt, {
-      keyString: this.keyString,
+function readJSON(text: string): unknown {
+  return JSON.parse(text);
+}
+
+function readResult<T>(result: unknown): T {
+  try {
+    return (typeof result === 'string' ? readJSON(result) : result) as T;
+  } catch {
+    throw new WxpayRequestError('response');
+  }
+}
+
+function readChannelCode(text: string): string | undefined {
+  try {
+    const data = readJSON(text);
+    if (
+      typeof data === 'object' && data !== null && 'code' in data &&
+      typeof data.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(data.code)
+    ) return data.code;
+  } catch {
+    // A non-JSON failure still has an HTTP status.
+  }
+}
+
+export class WxpaySDK {
+  readonly mchid: string;
+  readonly #signer: { mchid: string; rsaSN: string; keyString: string };
+  readonly #endpoint: string;
+  readonly #apiV3KeyString?: string;
+  readonly #platformPublicKey?: PlatformPublicKey;
+  readonly #verifier?: ResponseVerifier;
+  readonly #fetch: typeof fetch;
+
+  isDebug: boolean;
+
+  constructor(config: WxpayConfig) {
+    this.mchid = config.mchid.trim();
+    this.#signer = {
       mchid: this.mchid,
-      rsaSN: this.rsaSN,
-    });
-  }
-
-  private log(...data: unknown[]): void {
-    if (this.isDebug) {
-      console.log(...data);
-    }
-  }
-
-  async request({
-    method,
-    path,
-    body,
-    headers,
-  }: {
-    method: 'POST' | 'GET';
-    path: string;
-    body?: unknown;
-    headers?: Record<string, string>;
-  }): Promise<unknown> {
-    const bodyStr = JSON.stringify(body);
-    const ua = 'zsqk-z1 0.0.1';
-    const requestInit: RequestInit = body
-      ? {
-        method,
-        headers: {
-          'User-Agent': ua,
-          ...headers,
-          Authorization: await this.genAuth({ method, path, body: bodyStr }),
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'Accept-Language': 'zh-CN',
-        },
-        body: bodyStr,
+      rsaSN: config.rsaSN.trim(),
+      keyString: config.keyString,
+    };
+    this.#endpoint = (config.endpoint ?? DEFAULT_ENDPOINT).replace(/\/+$/, '');
+    this.#apiV3KeyString = config.apiV3KeyString;
+    this.#platformPublicKey = config.platformPublicKey;
+    if (config.verifyResponses ?? config.platformPublicKey !== undefined) {
+      const url = new URL(this.#endpoint);
+      if (
+        url.protocol !== 'https:' || url.username || url.password ||
+        url.search || url.hash
+      ) {
+        throw new TypeError(
+          'WeChat Pay verification requires an HTTPS endpoint',
+        );
       }
-      : {
-        method,
-        headers: {
-          'User-Agent': ua,
-          ...headers,
-          Authorization: await this.genAuth({ method, path, body: '' }),
-          Accept: 'application/json',
-          'Accept-Language': 'zh-CN',
-        },
-      };
-    const res = await fetch(`${this.endpoint}${path}`, requestInit);
-
-    const text = await res.text();
-
-    if (res.status >= 300) {
-      if (res.headers.get('Content-Type') === 'application/json') {
-        throw new Error(text);
-      }
-      throw new Error(`${res.status} ${text}`);
+      this.#verifier = new ResponseVerifier(config.platformPublicKey);
     }
-
-    this.log('res.headers', res.headers);
-    if (res.headers.get('Content-Type')?.includes('application/json')) {
-      return JSON.parse(text);
-    }
-    return text;
+    this.#fetch = config.fetcher ?? globalThis.fetch.bind(globalThis);
+    this.isDebug = config.isDebug ?? false;
   }
 
-  /**
-   * 微信支付调起 JSAPI下单
-   * @link <https://pay.weixin.qq.com/docs/merchant/apis/jsapi-payment/direct-jsons/jsapi-prepay.html>
-   * @param p
-   * @returns
-   */
-  public async prepay(p: PrepayReqParams): Promise<PrepayRes> {
+  async #readResponse(
+    { method, path, body, headers }: WxpayRequestOptions,
+    signal?: AbortSignal,
+  ): Promise<ResponseData> {
+    if (!path.startsWith('/') || path.startsWith('//') || /[\\#]/.test(path)) {
+      throw new WxpayRequestError('signing');
+    }
+    const serialized = body === undefined ? undefined : JSON.stringify(body);
+    let authorization: string;
+    try {
+      if (
+        !this.mchid || !this.#signer.rsaSN || !this.#signer.keyString.trim()
+      ) {
+        throw new TypeError('Missing merchant signing configuration');
+      }
+      authorization = await genAuth(
+        { method, path, body: serialized ?? '' },
+        this.#signer,
+      );
+    } catch {
+      throw new WxpayRequestError('signing');
+    }
+
+    const requestHeaders = new Headers(headers);
+    requestHeaders.set('User-Agent', 'zsqk-z1 0.0.1');
+    requestHeaders.set('Authorization', authorization);
+    requestHeaders.set('Accept', 'application/json');
+    requestHeaders.set('Accept-Language', 'zh-CN');
+    if (serialized !== undefined) {
+      requestHeaders.set('Content-Type', 'application/json');
+    }
+    if (this.#platformPublicKey) {
+      requestHeaders.set('Wechatpay-Serial', this.#platformPublicKey.id);
+    }
+
+    try {
+      signal?.throwIfAborted();
+      const response = await this.#fetch(`${this.#endpoint}${path}`, {
+        method,
+        signal,
+        redirect: this.#verifier ? 'error' : undefined,
+        headers: requestHeaders,
+        body: serialized,
+      });
+      return { response, body: new Uint8Array(await response.arrayBuffer()) };
+    } catch {
+      throw new WxpayRequestError('transport');
+    }
+  }
+
+  #requestSignal(signal?: AbortSignal): AbortSignal | undefined {
+    return signal ??
+      (this.#verifier ? AbortSignal.timeout(DEFAULT_TIMEOUT_MS) : undefined);
+  }
+
+  /** Send an API v3 request. Verification mode authenticates raw response bytes. */
+  async request(
+    options: WxpayRequestOptions,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const requestSignal = this.#requestSignal(signal);
+    if (
+      this.#verifier && options.method === 'GET' &&
+      options.path === CERTIFICATES_PATH
+    ) {
+      return (await this.#loadCertificates(requestSignal)).data;
+    }
+    const { response, body } = await this.#readResponse(options, requestSignal);
+    if (this.isDebug) console.log('WeChat Pay HTTP status', response.status);
+
+    if (
+      this.#verifier &&
+      (response.ok || response.headers.has('Wechatpay-Signature'))
+    ) {
+      try {
+        await this.#verifier.verify(
+          { headers: response.headers, body },
+          () => this.getCertificates(requestSignal),
+        );
+      } catch {
+        throw new WxpayRequestError('response', response.status);
+      }
+    }
+
+    const text = decoder.decode(body);
+    if (!response.ok) {
+      // WeChat's API examples treat unsigned HTTP errors separately from success.
+      const isChannelError = response.headers.has('Wechatpay-Signature') ||
+        response.headers.get('Content-Type')?.includes('application/json');
+      throw new WxpayRequestError(
+        'http',
+        response.status,
+        isChannelError ? readChannelCode(text) : undefined,
+      );
+    }
+    if (!response.headers.get('Content-Type')?.includes('application/json')) {
+      return text;
+    }
+    try {
+      return readJSON(text);
+    } catch {
+      throw new WxpayRequestError('response', response.status);
+    }
+  }
+
+  /** Start JSAPI payment. */
+  async prepay(p: PrepayReqParams, signal?: AbortSignal): Promise<PrepayRes> {
     const res = await this.request({
       method: 'POST',
       path: '/v3/pay/transactions/jsapi',
       body: p,
-    });
-    if (typeof res !== 'string') {
-      throw new Error('请求有误!');
-    }
-    const { prepay_id } = JSON.parse(res);
-    return { prepay_id };
+    }, signal);
+    return readResult<PrepayRes>(res);
   }
 
-  /**
-   * 微信支付订单号查询订单
-   * @link <https://pay.weixin.qq.com/docs/merchant/apis/jsapi-payment/query-by-wx-trade-no.html>
-   * @param transaction_id
-   * @returns
-   */
-  public async queryByID(transaction_id: string): Promise<PayDetailRes> {
-    const p = new URLSearchParams();
-    p.set('mchid', this.mchid);
-    const res = await this.request({
-      method: 'GET',
-      path: `/v3/pay/transactions/id/${transaction_id}?${p}`,
-    });
-    if (typeof res !== 'string') {
-      throw new Error('请求有误!');
-    }
-    const result = JSON.parse(res);
-    return result;
-  }
-
-  /**
-   * 商户订单号查询订单
-   * @link <https://pay.weixin.qq.com/docs/merchant/apis/jsapi-payment/query-by-out-trade-no.html>
-   * @param out_trade_no
-   * @returns
-   */
-  public async queryByOutTradeNo(
-    out_trade_no: string,
+  /** Query an original transaction by its WeChat Pay transaction ID. */
+  async queryByID(
+    transactionID: string,
+    signal?: AbortSignal,
   ): Promise<PayDetailRes> {
-    const p = new URLSearchParams();
-    p.set('mchid', this.mchid);
+    const query = new URLSearchParams({ mchid: this.mchid });
     const res = await this.request({
       method: 'GET',
-      path: `/v3/pay/transactions/out-trade-no/${out_trade_no}?${p}`,
-    });
-    if (typeof res !== 'string') {
-      throw new Error('请求有误!');
-    }
-    const result = JSON.parse(res);
-    return result;
+      path: `/v3/pay/transactions/id/${
+        encodeURIComponent(transactionID)
+      }?${query}`,
+    }, signal);
+    return readResult<PayDetailRes>(res);
   }
 
-  /**
-   * 微信支付-退款申请
-   * @link <https://pay.weixin.qq.com/docs/merchant/apis/jsapi-payment/create.html>
-   * @param p
-   * @returns
-   */
-  public async refunds(p: RefundReqParams): Promise<RefundRes> {
+  /** Query an original transaction by its merchant order number. */
+  async queryByOutTradeNo(
+    outTradeNo: string,
+    signal?: AbortSignal,
+  ): Promise<PayDetailRes> {
+    const query = new URLSearchParams({ mchid: this.mchid });
+    const res = await this.request({
+      method: 'GET',
+      path: `/v3/pay/transactions/out-trade-no/${
+        encodeURIComponent(outTradeNo)
+      }?${query}`,
+    }, signal);
+    return readResult<PayDetailRes>(res);
+  }
+
+  /** Submit a refund with its merchant refund number. */
+  async refunds(p: RefundReqParams, signal?: AbortSignal): Promise<RefundRes> {
     const res = await this.request({
       method: 'POST',
-      path: '/v3/refund/domestic/refunds',
+      path: REFUNDS_PATH,
       body: p,
-    });
-    if (typeof res === 'string') {
-      return JSON.parse(res);
-    }
-    return res as RefundRes;
+    }, signal);
+    return readResult<RefundRes>(res);
   }
-  /**
-   * 获取平台证书
-   * 接口的频率限制: 单个商户号1000 次/s
-   * @link <https://pay.weixin.qq.com/docs/merchant/apis/platform-certificate/api-v3-get-certificates/get.html>
-   * @returns
-   */
-  public async getCertificates(): Promise<
-    Array<
-      Omit<Certificate, 'encrypt_certificate'> & {
-        /** 解密后的证书原文 */
-        certificate: string;
-      }
-    >
-  > {
-    if (!this.apiV3Key) {
-      throw new Error('apiV3Key is not set');
+
+  /** Query a refund by its merchant refund number. */
+  async queryRefund(
+    outRefundNo: string,
+    signal?: AbortSignal,
+  ): Promise<RefundRes> {
+    const res = await this.request({
+      method: 'GET',
+      path: `${REFUNDS_PATH}/${encodeURIComponent(outRefundNo)}`,
+    }, signal);
+    return readResult<RefundRes>(res);
+  }
+
+  /** Download and decrypt platform certificates using the merchant API v3 key. */
+  async getCertificates(signal?: AbortSignal): Promise<DecryptedCertificate[]> {
+    return (await this.#loadCertificates(this.#requestSignal(signal)))
+      .decrypted;
+  }
+
+  async #loadCertificates(signal?: AbortSignal) {
+    const keyBytes = new TextEncoder().encode(this.#apiV3KeyString ?? '');
+    if (keyBytes.length !== 32) throw new WxpayRequestError('signing');
+    const key = await crypto.subtle.importKey(
+      'raw',
+      keyBytes,
+      'AES-GCM',
+      false,
+      ['decrypt'],
+    );
+    const { response, body } = await this.#readResponse(
+      { method: 'GET', path: CERTIFICATES_PATH },
+      signal,
+    );
+    if (!response.ok) {
+      throw new WxpayRequestError(
+        'http',
+        response.status,
+        readChannelCode(decoder.decode(body)),
+      );
     }
-    const res = await this.request({ method: 'GET', path: '/v3/certificates' });
-    assertUnknownObject(res);
-    assertArray(res.data);
-    const apiV3Key = await this.apiV3Key;
-    return Promise.all(res.data.map(async (v) => {
-      assertCertificate(v);
-      const { encrypt_certificate, ...rest } = v;
-      return {
-        certificate: await decryptCertificate(apiV3Key, encrypt_certificate),
-        ...rest,
-      };
-    }));
+    try {
+      const data = readJSON(decoder.decode(body));
+      assertUnknownObject(data);
+      assertArray(data.data);
+      const decrypted = await Promise.all(data.data.map(async (item) => {
+        assertCertificate(item);
+        const { encrypt_certificate, ...metadata } = item;
+        if (encrypt_certificate.algorithm !== 'AEAD_AES_256_GCM') {
+          throw new Error('Invalid WeChat Pay certificate encryption');
+        }
+        return {
+          ...metadata,
+          certificate: await decryptCertificate(key, encrypt_certificate),
+        };
+      }));
+      await this.#verifier?.acceptCertificates({
+        headers: response.headers,
+        body,
+      }, decrypted);
+      return { data, decrypted };
+    } catch {
+      throw new WxpayRequestError('response', response.status);
+    }
   }
 }
