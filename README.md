@@ -1,6 +1,6 @@
 # weixin-pay-sdk
 
-weixin pay SDK for deno (v3)
+weixin pay SDK for Web (v3)
 
 适用于微信支付 API 的 JS SDK. 使用 TypeScript 编写, 推荐在 Deno 环境下运行.
 

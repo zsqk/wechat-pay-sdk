@@ -77,10 +77,12 @@ export function assertCertificate(v: unknown): asserts v is Certificate {
 }
 
 /**
- * 解密微信传来的证书
- * @param key
- * @param v
- * @returns
+ * 解密微信返回的单张平台证书, 得到用于验签的 X.509 PEM。
+ * 调用方仍须核对证书序列号, 并验证整个证书下载响应的签名。
+ *
+ * @param key 由商户 API V3 密钥导入的 AES-GCM 解密密钥
+ * @param v 微信提供的密文、nonce 和附加认证数据
+ * @returns 解密后的 PEM 文本
  */
 export async function decryptCertificate(
   key: CryptoKey,
@@ -89,6 +91,7 @@ export async function decryptCertificate(
   const decryptedData = await decrypt(
     key,
     {
+      // nonce 是这次加密所用的 IV, 按微信传来的 UTF-8 内容使用。
       encodingType: 'utf8',
       data: v.nonce,
     },
@@ -97,6 +100,7 @@ export async function decryptCertificate(
       data: v.ciphertext,
     },
     {
+      // 附加数据参与 GCM 完整性校验, 必须与微信加密时使用的一致。
       additionalData: v.associated_data
         ? { encodingType: 'utf8', data: v.associated_data }
         : undefined,

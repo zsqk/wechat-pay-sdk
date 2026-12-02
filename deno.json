@@ -1,11 +1,14 @@
 {
   "name": "@zsqk/wechat-pay-sdk",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "exports": "./src/wxpay.ts",
   "compilerOptions": {
     "strict": true
   },
   "lock": false,
+  "publish": {
+    "exclude": ["src/**/*.test.ts"]
+  },
   "lint": {
     "rules": {
       "tags": ["recommended"],
@@ -24,6 +27,8 @@
     "singleQuote": true
   },
   "imports": {
+    "@peculiar/asn1-schema": "npm:@peculiar/asn1-schema@^3.1.0",
+    "@peculiar/asn1-x509": "npm:@peculiar/asn1-x509@^3.1.0",
     "@std/encoding": "jsr:@std/encoding@^1.0.5",
     "@zsqk/somefn": "jsr:@zsqk/somefn@^0.1.1"
   }
