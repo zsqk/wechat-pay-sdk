@@ -1,36 +1,73 @@
-# weixin-pay-sdk
+# 微信支付 V3 SDK
 
-weixin pay SDK for deno (v3)
+适用于微信支付 API V3 的 TypeScript SDK。运行时使用 Fetch、Web Crypto、
+`AbortSignal` 和文本编码等 Web 标准 API，支持 Deno、Node.js 22.12+，
+以及具备这些 API 的浏览器安全上下文和 Worker。
 
-适用于微信支付 API 的 JS SDK. 使用 TypeScript 编写, 推荐在 Deno 环境下运行.
+实际支付、退款和证书下载需要商户密钥，应从可信的服务端发起。
+浏览器和小程序应调用自己的后端。浏览器可以运行 SDK，接口仍受跨域规则约束。
 
-主要特性为:
+## 安装
 
-1. 功能. 计划支持微信支付 API 的所有功能.
-2. 性能. 尽量使用 Web API, 而不是 JS, 保证性能.
-3. 兼容. 尽量使用 Web API, 兼容浏览器环境及 Deno.
+Deno 项目可从 JSR 安装。
 
-主要功能有:
+```sh
+deno add jsr:@zsqk/wechat-pay-sdk
+```
 
-- [x] 1. [基础] 签名
-- [ ] 2. [业务] 发起商家转账
+使用 npm 的项目也可从 JSR 安装，浏览器项目可通过 bundler 打包。
 
-## 文档标准
+```sh
+npx jsr add @zsqk/wechat-pay-sdk
+```
 
-微信支付 v3 的 API 文档至少有两种, 以支付下单为例:
+## 查询退款
 
-1. <https://pay.weixin.qq.com/docs/merchant/apis/jsapi-payment/direct-jsons/jsapi-prepay.html>
-2. <https://pay.weixin.qq.com/wiki/doc/apiv3/apis/chapter3_1_1.shtml>
+以下示例在服务端运行。商户私钥从服务端安全配置读取。微信支付公钥及其 ID
+从微信商户平台获取。
 
-我们使用前者. 因为当前时间查看时, 前者文档显示的更新时间为 `2023.08.16`,
-而后者文档显示的更新时间为 `2022.09.05`. 前者受到了微信支付更良好的维护.
+```ts
+import { WxpaySDK } from '@zsqk/wechat-pay-sdk';
 
-除了文档版本的区别, 从面向的用户群上还分为两种:
+const wxpay = new WxpaySDK({
+  mchid: '商户号',
+  rsaSN: '商户 API 证书序列号',
+  keyString: '商户 API 证书私钥的 PKCS#8 Base64 内容',
+  platformPublicKey: {
+    id: 'PUB_KEY_ID_...',
+    pem: '与 ID 对应的微信支付公钥 PEM',
+  },
+  verifyResponses: true,
+});
 
-1. 商户平台: <https://pay.weixin.qq.com/docs/merchant/products/jsapi-payment/introduction.html>
-2. 合作伙伴平台: <https://pay.weixin.qq.com/docs/partner/products/partner-jsapi-payment/introduction.html>
+const refund = await wxpay.queryRefund(
+  '商户退款单号',
+  AbortSignal.timeout(10_000),
+);
+```
 
-## 版本号
+## 验签模式
 
-大版本号跟随微信支付 API, 比如现在微信支付 API 版本为 `v3`, 那么 weixin-pay-sdk
-的版本号则为 `3.x.x`.
+| 模式             | 配置                                                                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 微信支付公钥     | 提供 `platformPublicKey.id` 和 `platformPublicKey.pem`，SDK 默认开启响应验签。                                                  |
+| 微信支付平台证书 | 提供 32 字节的商户 API V3 密钥 `apiV3KeyString`，并设定 `verifyResponses: true`。SDK 会验证证书下载响应，并管理证书缓存及轮换。 |
+
+平台证书和公钥的切换期可同时配置两种方式。SDK 根据响应头 `Wechatpay-Serial`
+选择验签密钥。商户私钥用于请求签名，商户 API V3 密钥用于解密证书。
+
+## 支持的操作
+
+- `prepay()` 创建 JSAPI 预支付单。
+- `queryByID()` 或 `queryByOutTradeNo()` 查询原交易。
+- `refunds()`
+  申请退款。结果未确认时，应使用原商户退款单号查询，按原单号处理重试。
+- `queryRefund()`
+  按商户退款单号查单。调用方应核对原交易、金额和入账方，再推进本地账务。
+- `getCertificates()` 下载并解密平台证书。
+- `request()` 发送其他 V3 请求。
+
+请求出错时，可读取 `WxpayRequestError` 的 `kind`、`status` 和 `code`。
+开启验签且调用方未提供取消信号时，默认使用 30 秒的请求截止时间。
+
+[微信支付 API V3 文档](https://pay.wechatpay.cn/doc/v3/merchant/4012365342)
