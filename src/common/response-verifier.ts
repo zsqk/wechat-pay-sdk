@@ -1,13 +1,19 @@
 import { decodeBase64 } from '@std/encoding';
 import type { X509Certificate } from 'node:crypto';
 
+// 接受有限的时钟偏差, 缩短旧响应可被重新使用的时间窗口。
 const MAX_CLOCK_SKEW_SECONDS = 5 * 60;
+// 即使证书本身仍有效, 也定期刷新平台发布的启用与弃用信息。
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const encoder = new TextEncoder();
 
-/** The public key and its ID as provided by WeChat Pay. */
+/**
+ * 从微信商户平台获取的验签公钥及其标识。
+ * id 以 PUB_KEY_ID_ 开头, pem 是与此 ID 对应的公钥文本。
+ */
 export type PlatformPublicKey = { id: string; pem: string };
 
+/** 从下载接口解密得到的证书及其平台元数据。 */
 export type DecryptedCertificate = {
   serial_no: string;
   effective_time?: string;
@@ -15,12 +21,14 @@ export type DecryptedCertificate = {
   certificate: string;
 };
 
+/** 验签使用证书自身有效期和微信平台启用、弃用时间的交集。 */
 type CachedCertificate = {
   certificate: X509Certificate;
   validFrom: number;
   validTo: number;
 };
 
+/** 先校验签名所需的头部和时间戳, 避免用过期响应触发证书下载。 */
 function readSignature(headers: Headers) {
   const serial = headers.get('Wechatpay-Serial');
   const timestamp = headers.get('Wechatpay-Timestamp');
@@ -38,9 +46,11 @@ function readSignature(headers: Headers) {
   return { serial, timestamp, nonce, signature };
 }
 
+/** 必须保留收到的原始响应字节, 包括 JSON 的空格和换行。 */
 type SignedResponse = { headers: Headers; body: Uint8Array };
 type Signature = ReturnType<typeof readSignature>;
 
+/** 公钥模式和证书模式都用 SPKI 公钥执行同一套 SHA256-RSA 验签。 */
 async function verify(
   details: Signature,
   body: Uint8Array,
@@ -53,6 +63,7 @@ async function verify(
     false,
     ['verify'],
   );
+  // 待验签串依次为时间戳、随机串和原始响应体, 每一段以 LF 结尾。
   const prefix = encoder.encode(`${details.timestamp}\n${details.nonce}\n`);
   const message = new Uint8Array(prefix.length + body.length + 1);
   message.set(prefix);
@@ -85,7 +96,7 @@ function verifyCertificateSignature(
     );
 }
 
-/** Verifies business replies and authenticates freshly downloaded certificates. */
+/** 为单个 SDK 实例验证业务响应和证书下载响应, 并缓存通过验证的证书。 */
 export class ResponseVerifier {
   readonly #publicKey?: PlatformPublicKey;
   #certificates = new Map<string, CachedCertificate>();
@@ -96,28 +107,34 @@ export class ResponseVerifier {
   }
 
   async #verifyPublicKey(signature: Signature, body: Uint8Array) {
+    // 只使用本地信任且与响应标识一致的微信公钥。
     if (this.#publicKey?.id !== signature.serial) return false;
     const pem = this.#publicKey.pem.replace(/-----[^-]+-----|\s+/g, '');
     return await verify(signature, body, decodeBase64(pem));
   }
 
-  /** Cache certificates only after their transport signature and serials match. */
+  /**
+   * 验证证书下载响应, 成功后才替换缓存。
+   * 候选证书已由调用方用 API V3 密钥解密, 这里继续核对证书身份和响应签名。
+   */
   async acceptCertificates(
     response: SignedResponse,
     decrypted: DecryptedCertificate[],
   ): Promise<void> {
     const signature = readSignature(response.headers);
-    // X.509 parsing is needed only in certificate mode. Public key mode uses Web Crypto.
+    // 1. 下载路径才加载 X.509 解析模块, 普通公钥模式使用 Web Crypto。
     const { X509Certificate } = await import('node:crypto');
     const next = new Map<string, CachedCertificate>();
     for (const item of decrypted) {
       const certificate = new X509Certificate(item.certificate);
       const serial = item.serial_no.toUpperCase();
+      // 2. 确保证书实际序列号与平台声明一致, 并拒绝重复的序列号。
       if (
         certificate.serialNumber.toUpperCase() !== serial || next.has(serial)
       ) {
         throw new Error('Invalid WeChat Pay certificate serial');
       }
+      // 证书在 X.509 有效期内也可能被微信提前弃用, 因此取更严格的窗口。
       next.set(serial, {
         certificate,
         validFrom: Math.max(
@@ -131,23 +148,30 @@ export class ResponseVerifier {
       });
     }
 
+    // 3. 轮换时先用已信任的旧证书验签。首次下载时使用解密后匹配的候选证书。
+    // 若签名标识是公钥 ID, 则使用调用方事先配置的微信公钥。
     const serial = signature.serial.toUpperCase();
     const signer = this.#certificates.get(serial) ?? next.get(serial);
     const verified = signature.serial.startsWith('PUB_KEY_ID_')
       ? await this.#verifyPublicKey(signature, response.body)
       : await verifyCertificateSignature(signer, signature, response.body);
     if (!verified) throw new Error('Invalid WeChat Pay certificate response');
+    // 4. 验签成功后整体替换缓存, 下载异常时保留原有缓存内容。
     this.#certificates = next;
     this.#refreshAt = Date.now() + CACHE_TTL_MS;
   }
 
-  /** Check the original body bytes using the WeChat Pay key named in the reply. */
+  /**
+   * 按响应头声明的公钥 ID 或证书序列号选择验签密钥。
+   * refreshCertificates 负责下载并交给 acceptCertificates 验证后更新缓存。
+   */
   async verify(
     response: SignedResponse,
     refreshCertificates: () => Promise<unknown>,
   ): Promise<void> {
     const signature = readSignature(response.headers);
     if (signature.serial.startsWith('PUB_KEY_ID_')) {
+      // 公钥 ID 必须与本地配置匹配, 公钥模式验签失败时不回退到证书模式。
       if (await this.#verifyPublicKey(signature, response.body)) return;
       throw new Error('Invalid WeChat Pay public key signature');
     }
@@ -156,6 +180,7 @@ export class ResponseVerifier {
     }
     const serial = signature.serial.toUpperCase();
     let certificate = this.#certificates.get(serial);
+    // 未见过的序列号可能来自平台证书轮换。过期或缓存到期时也重新下载。
     if (
       !certificate || !isValid(certificate, signature.timestamp) ||
       Date.now() >= this.#refreshAt
@@ -163,6 +188,7 @@ export class ResponseVerifier {
       await refreshCertificates();
       certificate = this.#certificates.get(serial);
     }
+    // 刷新后仍须匹配响应声明的证书, 并用该证书验证原始响应。
     if (
       !await verifyCertificateSignature(certificate, signature, response.body)
     ) {
